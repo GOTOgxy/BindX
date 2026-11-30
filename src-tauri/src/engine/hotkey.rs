@@ -1,7 +1,8 @@
 use crate::config::HotkeyEntry;
 use crate::engine::win32::{
-    find_installed_web_app_for_url, find_window_for_entry, get_vk_code, launch_app, launch_installed_web_app,
-    open_url_in_browser, resolve_app_executable_path, toggle_app_window,
+    find_installed_web_app_for_url, find_running_process_path, find_window_for_entry, get_vk_code,
+    launch_app, launch_installed_web_app, open_url_in_browser, resolve_app_executable_path,
+    toggle_app_window,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -254,13 +255,6 @@ fn handle_hotkey_trigger(
         return;
     }
 
-    // Window was not found!
-    // Either the app is running in tray without an active window (e.g. NetEase Cloud Music),
-    // or the app has not been launched yet.
-    if !entry.launch_if_not_running {
-        return;
-    }
-
     let exe_name = match entry.target_type.as_deref() {
         Some("browser_tab") => entry.exe_name.as_deref(),
         Some("builtin") | _ => {
@@ -279,6 +273,33 @@ fn handle_hotkey_trigger(
             }
         }
     };
+
+    // Window was not found!
+    // Either the app is running in tray without an active window (e.g. QQ Music / NetEase Cloud Music),
+    // or the app has not been launched yet.
+    let tray_aware = entry.tray_aware.unwrap_or(false)
+        || entry
+            ._runtime_profile
+            .get("show_behavior")
+            .and_then(|v| v.as_str())
+            == Some("relaunch_existing_instance");
+
+    if !entry.launch_if_not_running {
+        if tray_aware {
+            let running_exe = exe_name
+                .and_then(find_running_process_path)
+                .or_else(|| {
+                    std::path::Path::new(entry.install_path.trim())
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(find_running_process_path)
+                });
+            if let Some(path) = running_exe {
+                let _ = launch_app(&path);
+            }
+        }
+        return;
+    }
 
     if entry.target_type.as_deref() == Some("browser_tab") {
         // For a browser tab, "launching" means reopening the target URL: ShellExecute

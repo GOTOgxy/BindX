@@ -27,11 +27,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowPlacement,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
+    GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+    WPF_RESTORETOMAXIMIZED, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_MINIMIZEBOX, WS_THICKFRAME,
 };
 
 pub const BINDX_EXTRA_INFO: usize = 0x42494E58;
@@ -269,8 +271,8 @@ struct SearchCriteria<'a> {
     is_web_app: bool,
     fg_hwnd: HWND,
     found_fg_hwnd: Option<HWND>,
-    found_hwnd: Option<HWND>,
-    hidden_candidate: Option<HWND>,
+    found_hwnd: Option<(HWND, i32)>,
+    hidden_candidate: Option<(HWND, i32)>,
 }
 
 pub fn find_window_ex(
@@ -306,6 +308,16 @@ pub fn find_window_ex(
         if (ex_style & (WS_EX_TOOLWINDOW.0 as i32)) != 0 {
             return BOOL(1);
         }
+        if criteria.title_keyword.is_none()
+            && (ex_style & ((WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) as i32)) != 0
+        {
+            return BOOL(1);
+        }
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        if criteria.title_keyword.is_none() && (style & (WS_DISABLED.0 as i32)) != 0 {
+            return BOOL(1);
+        }
 
         let class_name = get_window_class_name(hwnd);
         let ignored_classes = [
@@ -316,6 +328,7 @@ pub fn find_window_ex(
             "MSCTFIME UI",
             "OrpheusShadow",
             "MozillaDropShadowWindowClass",
+            "QQMusic_Daemon_Wnd",
         ];
         if ignored_classes.iter().any(|&c| class_name.eq_ignore_ascii_case(c)) {
             return BOOL(1);
@@ -378,30 +391,78 @@ pub fn find_window_ex(
 
         let is_visible = IsWindowVisible(hwnd).as_bool() && !is_window_cloaked(hwnd);
 
+        let trimmed_title = title.trim();
+        if criteria.title_keyword.is_none() {
+            let ignored_titles = [
+                "DynamicLyricWindow",
+                "DesktopLyric",
+                "LyricWindow",
+            ];
+            if ignored_titles.iter().any(|&t| trimmed_title.eq_ignore_ascii_case(t)) {
+                return BOOL(1);
+            }
+        }
+
         let is_primary_class = class_name.eq_ignore_ascii_case("OrpheusBrowserHost")
             || class_name.eq_ignore_ascii_case("WeChatMainWndForPC")
             || class_name.eq_ignore_ascii_case("Chrome_WidgetWin_1")
-            || class_name.eq_ignore_ascii_case("MozillaWindowClass");
+            || class_name.eq_ignore_ascii_case("MozillaWindowClass")
+            || class_name.eq_ignore_ascii_case("TXGuiFoundation");
 
-        let has_meaningful_title = !title.trim().is_empty();
+        let has_meaningful_title = !trimmed_title.is_empty();
+        if !(has_meaningful_title || is_primary_class) {
+            return BOOL(1);
+        }
+
+        let mut wp = WINDOWPLACEMENT::default();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        let (norm_w, norm_h) = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            let rc = wp.rcNormalPosition;
+            (rc.right - rc.left, rc.bottom - rc.top)
+        } else {
+            (0, 0)
+        };
+
+        // Filter out zero-sized or tiny helper/ghost windows unless matched by explicit title/primary class
+        if criteria.title_keyword.is_none() && !is_primary_class && (norm_w < 120 || norm_h < 80) {
+            return BOOL(1);
+        }
+
+        // Score window quality so real main windows always beat auxiliary/lyric/daemon windows
+        let mut score: i32 = 0;
+        let is_unowned = match GetWindow(hwnd, GW_OWNER) {
+            Ok(owner) => owner.0.is_null(),
+            Err(_) => true,
+        };
+        if is_unowned {
+            score += 100;
+        }
+        if (style & ((WS_MINIMIZEBOX.0 | WS_THICKFRAME.0) as i32)) != 0 {
+            score += 40;
+        }
+        if is_primary_class {
+            score += 30;
+        }
+        if norm_w >= 400 && norm_h >= 300 {
+            score += 50;
+        } else if norm_w >= 200 && norm_h >= 150 {
+            score += 20;
+        }
+        if has_meaningful_title {
+            score += 10;
+        }
 
         if is_visible {
-            if has_meaningful_title || is_primary_class {
-                // If this is currently the active foreground window, remember it with highest priority!
-                if hwnd == criteria.fg_hwnd {
-                    criteria.found_fg_hwnd = Some(hwnd);
-                }
-                if criteria.found_hwnd.is_none() {
-                    criteria.found_hwnd = Some(hwnd);
-                }
-                // If we already found the foreground window, we can stop early
-                if criteria.found_fg_hwnd.is_some() {
-                    return BOOL(0);
-                }
+            if hwnd == criteria.fg_hwnd {
+                criteria.found_fg_hwnd = Some(hwnd);
+                return BOOL(0);
+            }
+            if criteria.found_hwnd.map_or(true, |(_, best)| score > best) {
+                criteria.found_hwnd = Some((hwnd, score));
             }
         } else {
-            if criteria.hidden_candidate.is_none() && (has_meaningful_title || is_primary_class) {
-                criteria.hidden_candidate = Some(hwnd);
+            if criteria.hidden_candidate.map_or(true, |(_, best)| score > best) {
+                criteria.hidden_candidate = Some((hwnd, score));
             }
         }
 
@@ -414,8 +475,8 @@ pub fn find_window_ex(
 
     // Foreground window takes priority when user is toggling an active browser/app window to hide/minimize
     criteria.found_fg_hwnd
-        .or(criteria.found_hwnd)
-        .or(criteria.hidden_candidate)
+        .or(criteria.found_hwnd.map(|(h, _)| h))
+        .or(criteria.hidden_candidate.map(|(h, _)| h))
 }
 
 pub fn find_window(exe_name: Option<&str>, title_keyword: Option<&str>) -> Option<HWND> {
