@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use crate::config::HotkeyEntry;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, MAX_PATH};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -29,11 +31,11 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
     GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
-    WPF_RESTORETOMAXIMIZED, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_MINIMIZEBOX, WS_THICKFRAME,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow,
+    ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_THICKFRAME,
 };
 
 pub const BINDX_EXTRA_INFO: usize = 0x42494E58;
@@ -264,28 +266,110 @@ pub fn is_pwa_window(hwnd: HWND) -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HideAction {
+    Minimize,
+    SwHide,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CandidateMeta {
+    index: usize,
+    is_visible: bool,
+    is_foreground: bool,
+    score: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowCandidate {
+    hwnd: HWND,
+    is_visible: bool,
+    is_foreground: bool,
+    is_unowned: bool,
+    is_minimized: bool,
+    score: i32,
+}
+
+#[derive(Clone, Debug)]
+struct HiddenWindowRecord {
+    hwnd_raw: isize,
+    rule_key: String,
+}
+
+static HIDDEN_WINDOWS: OnceLock<Mutex<Vec<HiddenWindowRecord>>> = OnceLock::new();
+
+fn hidden_windows_store() -> &'static Mutex<Vec<HiddenWindowRecord>> {
+    HIDDEN_WINDOWS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn wants_sw_hide(hide_behavior: Option<&str>) -> bool {
+    let behavior = hide_behavior.unwrap_or("minimize").trim().to_lowercase();
+    behavior.contains("tray") || behavior.contains("taskbar_hidden") || behavior == "hide"
+}
+
+/// Never SW_HIDE an owned window (modals/dialogs/popups) or any window when multiple
+/// matching windows are visible — doing so hides it from Taskbar/Alt+Tab and can
+/// permanently orphan it behind another visible window.
+pub fn select_hide_action(wants_hide: bool, visible_window_count: usize, is_unowned: bool) -> HideAction {
+    if !wants_hide || !is_unowned || visible_window_count > 1 {
+        HideAction::Minimize
+    } else {
+        HideAction::SwHide
+    }
+}
+
+fn select_best_candidate_index(candidates: &[CandidateMeta]) -> Option<usize> {
+    if let Some(fg) = candidates.iter().find(|c| c.is_visible && c.is_foreground) {
+        return Some(fg.index);
+    }
+    if let Some(vis) = candidates
+        .iter()
+        .filter(|c| c.is_visible)
+        .max_by(|a, b| a.score.cmp(&b.score).then_with(|| b.index.cmp(&a.index)))
+    {
+        return Some(vis.index);
+    }
+    candidates
+        .iter()
+        .filter(|c| !c.is_visible)
+        .max_by(|a, b| a.score.cmp(&b.score).then_with(|| b.index.cmp(&a.index)))
+        .map(|c| c.index)
+}
+
+fn select_best_candidate(candidates: &[WindowCandidate]) -> Option<WindowCandidate> {
+    let metas: Vec<CandidateMeta> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, c)| CandidateMeta {
+            index,
+            is_visible: c.is_visible,
+            is_foreground: c.is_foreground,
+            score: c.score,
+        })
+        .collect();
+    select_best_candidate_index(&metas).map(|idx| candidates[idx])
+}
+
 struct SearchCriteria<'a> {
     exe_name: Option<String>,
     title_keyword: Option<&'a str>,
     hints: &'a [String],
     is_web_app: bool,
     fg_hwnd: HWND,
-    found_fg_hwnd: Option<HWND>,
-    found_hwnd: Option<(HWND, i32)>,
-    hidden_candidate: Option<(HWND, i32)>,
+    candidates: Vec<WindowCandidate>,
 }
 
-pub fn find_window_ex(
+fn collect_matching_windows(
     exe_name: Option<&str>,
     title_keyword: Option<&str>,
     hints: &[String],
     is_web_app: bool,
-) -> Option<HWND> {
+) -> Vec<WindowCandidate> {
     let norm_exe = exe_name.map(|s| normalize_exe_name(s)).filter(|s| !s.is_empty());
     let title_keyword = title_keyword.map(|s| s.trim()).filter(|s| !s.is_empty());
 
     if norm_exe.is_none() && title_keyword.is_none() && hints.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let fg_hwnd = unsafe { GetForegroundWindow() };
@@ -296,9 +380,7 @@ pub fn find_window_ex(
         hints,
         is_web_app,
         fg_hwnd,
-        found_fg_hwnd: None,
-        found_hwnd: None,
-        hidden_candidate: None,
+        candidates: Vec::new(),
     };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -452,19 +534,14 @@ pub fn find_window_ex(
             score += 10;
         }
 
-        if is_visible {
-            if hwnd == criteria.fg_hwnd {
-                criteria.found_fg_hwnd = Some(hwnd);
-                return BOOL(0);
-            }
-            if criteria.found_hwnd.map_or(true, |(_, best)| score > best) {
-                criteria.found_hwnd = Some((hwnd, score));
-            }
-        } else {
-            if criteria.hidden_candidate.map_or(true, |(_, best)| score > best) {
-                criteria.hidden_candidate = Some((hwnd, score));
-            }
-        }
+        criteria.candidates.push(WindowCandidate {
+            hwnd,
+            is_visible,
+            is_foreground: hwnd == criteria.fg_hwnd,
+            is_unowned,
+            is_minimized: IsIconic(hwnd).as_bool(),
+            score,
+        });
 
         BOOL(1)
     }
@@ -473,42 +550,91 @@ pub fn find_window_ex(
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut criteria as *mut _ as isize));
     }
 
-    // Foreground window takes priority when user is toggling an active browser/app window to hide/minimize
-    criteria.found_fg_hwnd
-        .or(criteria.found_hwnd.map(|(h, _)| h))
-        .or(criteria.hidden_candidate.map(|(h, _)| h))
+    criteria.candidates
+}
+
+pub fn find_window_ex(
+    exe_name: Option<&str>,
+    title_keyword: Option<&str>,
+    hints: &[String],
+    is_web_app: bool,
+) -> Option<HWND> {
+    let candidates = collect_matching_windows(exe_name, title_keyword, hints, is_web_app);
+    select_best_candidate(&candidates).map(|c| c.hwnd)
 }
 
 pub fn find_window(exe_name: Option<&str>, title_keyword: Option<&str>) -> Option<HWND> {
     find_window_ex(exe_name, title_keyword, &[], false)
 }
 
-pub fn find_window_for_entry(entry: &HotkeyEntry) -> Option<HWND> {
-    let is_web_app = entry.target_type.as_deref() == Some("browser_tab");
-    let (exe_name, title_keyword) = match entry.target_type.as_deref() {
-        Some("browser_tab") => {
-            (entry.exe_name.as_deref(), entry.title_keyword.as_deref())
-        }
+pub fn resolve_entry_exe_and_title(entry: &HotkeyEntry) -> (Option<String>, Option<String>) {
+    let title_keyword = entry
+        .title_keyword
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let exe_name = match entry.target_type.as_deref() {
+        Some("browser_tab") => entry
+            .exe_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         Some("builtin") | _ => {
-            let exe = if let Some(ref e) = entry.exe_name {
-                Some(e.as_str())
-            } else {
-                match entry.app.to_lowercase().as_str() {
-                    "cloudmusic" => Some("cloudmusic.exe"),
-                    "wechat" => Some("WeChat.exe"),
-                    "termius" => Some("Termius.exe"),
-                    "zotero" => Some("zotero.exe"),
-                    "vscode" | "code" => Some("Code.exe"),
-                    "terminal" => Some("wt.exe"),
-                    "edge" | "msedge" => Some("msedge.exe"),
-                    "chrome" => Some("chrome.exe"),
-                    _ => None,
+            if let Some(ref e) = entry.exe_name {
+                let t = e.trim();
+                if !t.is_empty() {
+                    Some(t.to_string())
+                } else {
+                    None
                 }
-            };
-            (exe, entry.title_keyword.as_deref())
+            } else {
+                None
+            }
+            .or_else(|| match entry.app.to_lowercase().as_str() {
+                "cloudmusic" => Some("cloudmusic.exe".to_string()),
+                "wechat" => Some("WeChat.exe".to_string()),
+                "termius" => Some("Termius.exe".to_string()),
+                "zotero" => Some("zotero.exe".to_string()),
+                "vscode" | "code" => Some("Code.exe".to_string()),
+                "terminal" => Some("wt.exe".to_string()),
+                "edge" | "msedge" => Some("msedge.exe".to_string()),
+                "chrome" => Some("chrome.exe".to_string()),
+                _ => None,
+            })
+            .or_else(|| {
+                let p = entry.install_path.trim();
+                if p.is_empty() {
+                    None
+                } else {
+                    Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string())
+                }
+            })
         }
     };
 
+    (exe_name, title_keyword)
+}
+
+pub fn entry_rule_key(entry: &HotkeyEntry) -> String {
+    let target_type = entry.target_type.as_deref().unwrap_or("win32").trim().to_lowercase();
+    let (exe_name, title_keyword) = resolve_entry_exe_and_title(entry);
+    let norm_exe = exe_name
+        .as_deref()
+        .map(normalize_exe_name)
+        .unwrap_or_default()
+        .to_lowercase();
+    let norm_title = title_keyword.unwrap_or_default().to_lowercase();
+    let norm_app = entry.app.trim().to_lowercase();
+    format!("{}|{}|{}|{}", target_type, norm_exe, norm_title, norm_app)
+}
+
+fn build_entry_hints(entry: &HotkeyEntry) -> Vec<String> {
     let mut hints = Vec::new();
     if let Some(ref kw) = entry.title_keyword {
         hints.push(kw.clone());
@@ -518,13 +644,126 @@ pub fn find_window_for_entry(entry: &HotkeyEntry) -> Option<HWND> {
     }
     if let Some(ref url) = entry.tab_url {
         let domain = url_origin(url);
-        let domain_clean = domain.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
+        let domain_clean = domain
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
         if !domain_clean.is_empty() {
             hints.push(domain_clean.to_string());
         }
     }
+    hints
+}
 
-    find_window_ex(exe_name, title_keyword, &hints, is_web_app)
+pub fn find_window_for_entry(entry: &HotkeyEntry) -> Option<HWND> {
+    let is_web_app = entry.target_type.as_deref() == Some("browser_tab");
+    let (exe_name, title_keyword) = resolve_entry_exe_and_title(entry);
+    let hints = build_entry_hints(entry);
+    find_window_ex(
+        exe_name.as_deref(),
+        title_keyword.as_deref(),
+        &hints,
+        is_web_app,
+    )
+}
+
+fn record_hidden_window(hwnd: HWND, rule_key: &str) {
+    let raw = hwnd.0 as isize;
+    if raw == 0 {
+        return;
+    }
+    if let Ok(mut guard) = hidden_windows_store().lock() {
+        if let Some(existing) = guard.iter_mut().find(|r| r.hwnd_raw == raw) {
+            existing.rule_key = rule_key.to_string();
+        } else {
+            guard.push(HiddenWindowRecord {
+                hwnd_raw: raw,
+                rule_key: rule_key.to_string(),
+            });
+        }
+    }
+}
+
+fn take_hidden_windows_for_rule(rule_key: &str) -> Vec<HWND> {
+    let mut to_restore = Vec::new();
+    if let Ok(mut guard) = hidden_windows_store().lock() {
+        let mut retained = Vec::with_capacity(guard.len());
+        for rec in guard.drain(..) {
+            let hwnd = HWND(rec.hwnd_raw as *mut _);
+            let alive = unsafe { IsWindow(hwnd).as_bool() };
+            if !alive {
+                continue;
+            }
+            let still_hidden = unsafe { !IsWindowVisible(hwnd).as_bool() };
+            if !still_hidden {
+                // Window was already restored externally (e.g. via app tray icon).
+                continue;
+            }
+            if rec.rule_key == rule_key {
+                to_restore.push(hwnd);
+            } else {
+                retained.push(rec);
+            }
+        }
+        *guard = retained;
+    }
+    to_restore
+}
+
+pub fn restore_hidden_windows_for_inactive_rules(entries: &[HotkeyEntry]) {
+    let active_hide_keys: HashSet<String> = entries
+        .iter()
+        .filter(|e| {
+            let hide_behavior = e._runtime_profile.get("hide_behavior").and_then(|v| v.as_str());
+            e.enabled && wants_sw_hide(hide_behavior)
+        })
+        .map(entry_rule_key)
+        .collect();
+
+    let mut to_restore = Vec::new();
+    if let Ok(mut guard) = hidden_windows_store().lock() {
+        let mut retained = Vec::with_capacity(guard.len());
+        for rec in guard.drain(..) {
+            let hwnd = HWND(rec.hwnd_raw as *mut _);
+            let alive = unsafe { IsWindow(hwnd).as_bool() };
+            if !alive {
+                continue;
+            }
+            let still_hidden = unsafe { !IsWindowVisible(hwnd).as_bool() };
+            if !still_hidden {
+                continue;
+            }
+            if active_hide_keys.contains(&rec.rule_key) {
+                retained.push(rec);
+            } else {
+                to_restore.push(hwnd);
+            }
+        }
+        *guard = retained;
+    }
+
+    for hwnd in to_restore {
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        }
+    }
+}
+
+pub fn restore_all_hidden_windows() {
+    let drained: Vec<HiddenWindowRecord> = if let Ok(mut guard) = hidden_windows_store().lock() {
+        guard.drain(..).collect()
+    } else {
+        return;
+    };
+
+    for rec in drained {
+        let hwnd = HWND(rec.hwnd_raw as *mut _);
+        unsafe {
+            if IsWindow(hwnd).as_bool() && !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            }
+        }
+    }
 }
 
 pub fn activate_window(hwnd: HWND) {
@@ -591,8 +830,7 @@ pub fn activate_window(hwnd: HWND) {
 
 pub fn minimize_or_hide_window(hwnd: HWND, hide_behavior: &str) {
     unsafe {
-        let behavior = hide_behavior.to_lowercase();
-        if behavior.contains("tray") || behavior.contains("taskbar_hidden") || behavior == "hide" {
+        if wants_sw_hide(Some(hide_behavior)) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         } else {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -618,6 +856,67 @@ pub fn toggle_app_window(
             activate_window(hwnd);
         }
     }
+}
+
+/// Toggle windows matching `entry`, prioritizing recovery of any windows previously
+/// hidden by BindX and downgrading unsafe SW_HIDE on multi-window / owned windows.
+/// Returns `true` if at least one matching window was handled.
+pub fn toggle_entry_windows(entry: &HotkeyEntry, hide_behavior: Option<&str>) -> bool {
+    let rule_key = entry_rule_key(entry);
+
+    // 1. Recovery priority: if BindX previously hid one or more windows for this rule
+    // and they are still hidden, restore them first so they are never orphaned behind
+    // another visible window of the same process.
+    let tracked_hidden = take_hidden_windows_for_rule(&rule_key);
+    if !tracked_hidden.is_empty() {
+        let last_idx = tracked_hidden.len() - 1;
+        for (idx, hwnd) in tracked_hidden.into_iter().enumerate() {
+            if idx == last_idx {
+                activate_window(hwnd);
+            } else {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+            }
+        }
+        return true;
+    }
+
+    // 2. Otherwise inspect all live matching windows of the target rule.
+    let is_web_app = entry.target_type.as_deref() == Some("browser_tab");
+    let (exe_name, title_keyword) = resolve_entry_exe_and_title(entry);
+    let hints = build_entry_hints(entry);
+    let candidates = collect_matching_windows(
+        exe_name.as_deref(),
+        title_keyword.as_deref(),
+        &hints,
+        is_web_app,
+    );
+
+    let Some(target) = select_best_candidate(&candidates) else {
+        return false;
+    };
+
+    if target.is_foreground && !target.is_minimized && target.is_visible {
+        let visible_count = candidates.iter().filter(|c| c.is_visible).count();
+        match select_hide_action(wants_sw_hide(hide_behavior), visible_count, target.is_unowned) {
+            HideAction::SwHide => {
+                unsafe {
+                    let _ = ShowWindow(target.hwnd, SW_HIDE);
+                }
+                record_hidden_window(target.hwnd, &rule_key);
+            }
+            HideAction::Minimize => {
+                unsafe {
+                    let _ = ShowWindow(target.hwnd, SW_MINIMIZE);
+                }
+            }
+        }
+    } else {
+        activate_window(target.hwnd);
+    }
+
+    true
 }
 
 pub fn launch_app(install_path: &str) -> Result<(), String> {
@@ -1531,5 +1830,106 @@ pub fn open_url_in_browser(url: &str, browser_exe: Option<&str>, app_window: boo
         } else {
             Err(format!("ShellExecuteW 失败，返回值: {}", result.0 as isize))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn sample_entry(app: &str, exe_name: Option<&str>, title_keyword: Option<&str>) -> HotkeyEntry {
+        HotkeyEntry {
+            app: app.to_string(),
+            hotkey: "CTRL+ALT+E".to_string(),
+            launch_if_not_running: true,
+            install_path: String::new(),
+            enabled: true,
+            _runtime_profile: serde_json::json!({ "hide_behavior": "hide" }),
+            target_type: Some("win32".to_string()),
+            name: Some(app.to_string()),
+            exe_name: exe_name.map(|s| s.to_string()),
+            title_keyword: title_keyword.map(|s| s.to_string()),
+            tab_url: None,
+            tab_mode: None,
+            tray_aware: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn hide_action_downgrades_to_minimize_for_multi_window_and_owned_windows() {
+        assert_eq!(select_hide_action(false, 1, true), HideAction::Minimize);
+        assert_eq!(select_hide_action(true, 1, true), HideAction::SwHide);
+        assert_eq!(select_hide_action(true, 2, true), HideAction::Minimize);
+        assert_eq!(select_hide_action(true, 1, false), HideAction::Minimize);
+        assert_eq!(select_hide_action(true, 2, false), HideAction::Minimize);
+    }
+
+    #[test]
+    fn wants_sw_hide_recognizes_hide_and_tray_only() {
+        assert!(!wants_sw_hide(None));
+        assert!(!wants_sw_hide(Some("minimize")));
+        assert!(wants_sw_hide(Some("hide")));
+        assert!(wants_sw_hide(Some("HIDE")));
+        assert!(wants_sw_hide(Some("tray")));
+        assert!(wants_sw_hide(Some("taskbar_hidden")));
+    }
+
+    #[test]
+    fn best_candidate_prefers_foreground_then_visible_highest_score() {
+        let candidates = vec![
+            CandidateMeta {
+                index: 0,
+                is_visible: true,
+                is_foreground: false,
+                score: 230,
+            },
+            CandidateMeta {
+                index: 1,
+                is_visible: true,
+                is_foreground: true,
+                score: 180,
+            },
+            CandidateMeta {
+                index: 2,
+                is_visible: false,
+                is_foreground: false,
+                score: 230,
+            },
+        ];
+        assert_eq!(select_best_candidate_index(&candidates), Some(1));
+
+        let no_fg = vec![
+            CandidateMeta {
+                index: 0,
+                is_visible: true,
+                is_foreground: false,
+                score: 180,
+            },
+            CandidateMeta {
+                index: 1,
+                is_visible: false,
+                is_foreground: false,
+                score: 230,
+            },
+        ];
+        assert_eq!(select_best_candidate_index(&no_fg), Some(0));
+    }
+
+    #[test]
+    fn rule_key_survives_hotkey_change_but_isolates_distinct_titles() {
+        let mut e1 = sample_entry("Obsidian", Some("obsidian.exe"), None);
+        let mut e2 = sample_entry("Obsidian", Some("obsidian.exe"), None);
+        e2.hotkey = "CTRL+ALT+O".to_string();
+        assert_eq!(entry_rule_key(&e1), entry_rule_key(&e2));
+
+        e1.target_type = Some("browser_tab".to_string());
+        e1.exe_name = Some("msedge.exe".to_string());
+        e1.title_keyword = Some("ChatGPT".to_string());
+
+        let mut e3 = e1.clone();
+        e3.title_keyword = Some("Gemini".to_string());
+        assert_ne!(entry_rule_key(&e1), entry_rule_key(&e3));
     }
 }

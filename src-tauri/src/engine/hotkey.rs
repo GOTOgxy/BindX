@@ -1,8 +1,8 @@
 use crate::config::HotkeyEntry;
 use crate::engine::win32::{
-    find_installed_web_app_for_url, find_running_process_path, find_window_for_entry, get_vk_code,
-    launch_app, launch_installed_web_app, open_url_in_browser, resolve_app_executable_path,
-    toggle_app_window,
+    find_installed_web_app_for_url, find_running_process_path, get_vk_code, launch_app,
+    launch_installed_web_app, open_url_in_browser, resolve_app_executable_path,
+    restore_all_hidden_windows, restore_hidden_windows_for_inactive_rules, toggle_entry_windows,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,7 @@ impl HotkeyEngine {
     }
 
     pub fn reload(&self, new_entries: Vec<HotkeyEntry>) {
+        restore_hidden_windows_for_inactive_rules(&new_entries);
         {
             let mut r = self.rules.lock().unwrap();
             *r = new_entries;
@@ -154,6 +155,7 @@ impl HotkeyEngine {
     }
 
     pub fn stop(&self) {
+        restore_all_hidden_windows();
         if !self.running.load(Ordering::SeqCst) {
             return;
         }
@@ -249,9 +251,9 @@ fn handle_hotkey_trigger(
     let hide_behavior = entry._runtime_profile.get("hide_behavior")
         .and_then(|v| v.as_str());
 
-    // Find window using smart identity match (AUMID for web apps, title/exe for win32)
-    if let Some(hwnd) = find_window_for_entry(entry) {
-        toggle_app_window(hwnd, hide_behavior);
+    // Toggle matching windows (restores any BindX-hidden windows first; downgrades unsafe
+    // SW_HIDE to minimize on multi-window / owned windows).
+    if toggle_entry_windows(entry, hide_behavior) {
         return;
     }
 

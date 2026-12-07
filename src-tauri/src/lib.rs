@@ -143,6 +143,11 @@ pub fn run() {
             detect_installed_web_app,
             restart_app
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                crate::engine::win32::restore_all_hidden_windows();
+            }
+        });
 }

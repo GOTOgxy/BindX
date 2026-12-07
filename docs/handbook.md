@@ -48,6 +48,9 @@
   - **PWA 窗口排除**：普通桌面客户端目标（非 `browser_tab`）且进程为 `msedge.exe` / `chrome.exe` 且未填 `title_keyword` 时，跳过 `is_pwa_window`（`!App` 独立网页应用窗口），避免通用浏览器快捷键误切 ChatGPT/Gemini 等独立 PWA。
   - **评分与优先级**：对候选窗口按主窗口质量打分（无 Owner `+100`、含 `WS_MINIMIZEBOX`/`WS_THICKFRAME` `+40`、主窗口类名 `+30`、常规尺寸 `>=400×300` `+50` / `>=200×150` `+20`、非空标题 `+10`）。可见性按 `IsWindowVisible && !DWMWA_CLOAKED` 判定；最终按**当前前台窗口**（支持多窗口浏览器/应用快速切换）> **最高分可见窗口** > **最高分隐藏/Cloaked 候选**取胜。
   - **最大化状态保留**（`activate_window`）：通过 `IsZoomed` 与 `WINDOWPLACEMENT` 的 `WPF_RESTORETOMAXIMIZED` 标志判定原窗口是否最大化；最小化还原时按需调用 `SW_SHOWMAXIMIZED` 或 `SW_RESTORE`，对已隐藏/后台窗口调用 `SW_SHOW`（避免 `SW_RESTORE` 强制取消最大化），原为最大化则补调 `SW_SHOWMAXIMIZED`，再置顶并聚焦。
+- **隐藏与恢复防丢护栏**（`toggle_entry_windows`）：
+  1. **多窗口 / 附属窗口保护**：当同规则存在 ≥ 2 个可见匹配窗口，或命中窗口带 `GW_OWNER`（弹出/设置/模态子窗）时，`hide` / `tray` 自动降级为 `SW_MINIMIZE`，避免子窗口从任务栏和 `Alt+Tab` 消失后无法找回。
+  2. **恢复优先与退出还原**：由 BindX 执行 `SW_HIDE` 隐藏的窗口会按规则键记录在 `HIDDEN_WINDOWS` 中；下次按下热键优先将同规则被藏窗口全部恢复（不被其他可见主窗口抢占），并在规则停用/删除、热键引擎停止或 BindX 退出时自动 `SW_SHOW` 还原。
 - **桌面客户端**：`install_path` 优先；否则 `exe_name` 依次按 *运行中进程路径 → App Paths 注册表 → 卸载注册表（DisplayName 前缀匹配 → DisplayIcon / InstallLocation）→ 常见安装目录（含 `%LOCALAPPDATA%\Programs` 一级子目录，覆盖 Termius 等按用户安装的程序）* 解析，再 `launch_app`。
 - **内置应用**：未填 `exe_name` 时按预设表映射：前端快捷预设及 `win32.rs::find_window_for_entry` 覆盖 `cloudmusic`→`cloudmusic.exe`、`wechat`→`WeChat.exe`、`termius`→`Termius.exe`、`zotero`→`zotero.exe`、`vscode`/`code`→`Code.exe`、`terminal`→`wt.exe`、`edge`/`msedge`→`msedge.exe`、`chrome`→`chrome.exe`（其中 `hotkey.rs` 启动兜底映射覆盖前六项，`edge`/`chrome` 预设由前端直接写入 `exe_name`；`normalize_exe_name` 亦支持上述别名归一化）。
 - **网页应用**：见 1.3。

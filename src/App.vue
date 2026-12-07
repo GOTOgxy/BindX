@@ -1410,14 +1410,14 @@
             <select class="input-field" v-model="hotkeyModal.data._runtime_profile.hide_behavior">
               <option value="minimize">最小化切换 (默认，前台再次按下最小化)</option>
               <option value="tray">托盘切换 (适用于网易云音乐、微信等后台软件)</option>
-              <option value="hide">窗口隐藏 (SW_HIDE 直接隐藏)</option>
+              <option value="hide">窗口隐藏 (单主窗口 SW_HIDE，多窗口自动降级最小化)</option>
             </select>
           </div>
           <div v-else class="form-item">
             <label class="form-label">切换行为</label>
             <select class="input-field" v-model="hotkeyModal.data._runtime_profile.hide_behavior">
               <option value="minimize">最小化切换 (前台再次按下最小化)</option>
-              <option value="hide">窗口隐藏 (SW_HIDE 直接隐藏)</option>
+              <option value="hide">窗口隐藏 (单主窗口 SW_HIDE，多窗口自动降级最小化)</option>
             </select>
           </div>
 

@@ -421,6 +421,7 @@ pub fn get_app_version() -> String {
 
 #[tauri::command]
 pub fn restart_app() -> Result<(), String> {
+    crate::engine::win32::restore_all_hidden_windows();
     let current_exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败: {}", e))?;
 
     #[cfg(windows)]
