@@ -892,6 +892,46 @@ pub fn activate_window(hwnd: HWND) {
                 let _ = SetForegroundWindow(hwnd);
             }
         }
+
+        // Some foreground apps refuse to yield (foreground lock / continuous
+        // input). A simulated ALT tap makes this process the last-input process,
+        // granting SetForegroundWindow rights; retry only when the first attempt
+        // failed so normal switches stay keystroke-free.
+        if GetForegroundWindow() != hwnd {
+            let alt_inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            wScan: 0,
+                            dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0),
+                            time: 0,
+                            dwExtraInfo: BINDX_EXTRA_INFO,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: BINDX_EXTRA_INFO,
+                        },
+                    },
+                },
+            ];
+            SendInput(&alt_inputs, std::mem::size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(hwnd);
+            debug_log(&format!(
+                "activate fallback ALT-tap: fg_now={:?} target={:?}",
+                GetForegroundWindow().0 as isize,
+                hwnd.0 as isize
+            ));
+        }
     }
 }
 
