@@ -72,7 +72,7 @@ Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Fla
 [UninstallRun]
 ; Remove the elevated-autostart scheduled task if present (best effort: deleting
 ; an admin-created task requires elevation; the in-app toggle removes it cleanly).
-Filename: "schtasks.exe"; Parameters: "/Delete /TN BindXAutostart /F"; Flags: runhidden skipifsilent; RunOnceId: "DelBindXAutostartTask"
+Filename: "schtasks.exe"; Parameters: "/Delete /TN BindXAutostart /F"; Flags: runhidden; RunOnceId: "DelBindXAutostartTask"
 
 [Code]
 // Stop a running BindX so its executable can be replaced.
