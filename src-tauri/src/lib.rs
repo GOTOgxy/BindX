@@ -10,7 +10,7 @@ use commands::*;
 use config::load_config;
 use engine::{HotkeyEngine, RemapEngine};
 use std::sync::Arc;
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 pub fn log_panic(info: &std::panic::PanicHookInfo) {
     use std::fs::OpenOptions;
@@ -90,8 +90,22 @@ pub fn run() {
                 }
             });
 
+            // Surface hotkey warnings (e.g. UIPI-blocked toggles on elevated apps)
+            let warn_handle = app.handle().clone();
+            engine::win32::set_warning_handler(move |msg| {
+                let _ = warn_handle.emit("hotkey-warning", msg.to_string());
+                if let Some(window) = warn_handle.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            });
+
             // Ensure autostart command line argument is synced
-            if cfg.app.autostart_enabled && autostart::is_autostart_enabled() {
+            if cfg.app.autostart_enabled
+                && !cfg.app.autostart_elevated
+                && autostart::is_autostart_enabled()
+            {
                 let _ = autostart::set_autostart(true);
             }
 
@@ -141,7 +155,8 @@ pub fn run() {
             get_install_mode,
             get_app_version,
             detect_installed_web_app,
-            restart_app
+            restart_app,
+            set_autostart_elevated
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

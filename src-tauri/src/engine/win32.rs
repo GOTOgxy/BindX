@@ -1,11 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 use crate::config::HotkeyEntry;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, MAX_PATH};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, MAX_PATH,
+    WIN32_ERROR,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -305,6 +309,69 @@ fn hidden_windows_store() -> &'static Mutex<Vec<HiddenWindowRecord>> {
 pub fn wants_sw_hide(hide_behavior: Option<&str>) -> bool {
     let behavior = hide_behavior.unwrap_or("minimize").trim().to_lowercase();
     behavior.contains("tray") || behavior.contains("taskbar_hidden") || behavior == "hide"
+}
+
+pub fn debug_log(msg: &str) {
+    if std::env::var_os("BINDX_DEBUG_LOG").is_none() {
+        return;
+    }
+    use std::io::Write;
+    let path = std::env::temp_dir().join("bindx_debug.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{}] {}", ts, msg);
+    }
+}
+
+type WarningHandler = Box<dyn Fn(&str) + Send + Sync + 'static>;
+static WARNING_HANDLER: OnceLock<Mutex<Option<WarningHandler>>> = OnceLock::new();
+static WARNING_COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+pub fn set_warning_handler<F>(handler: F)
+where
+    F: Fn(&str) + Send + Sync + 'static,
+{
+    let cell = WARNING_HANDLER.get_or_init(|| Mutex::new(None));
+    *cell.lock().unwrap() = Some(Box::new(handler));
+}
+
+fn notify_warning(cooldown_key: &str, message: &str) {
+    debug_log(&format!("warning: {}", message));
+    let cooldowns = WARNING_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let mut map = cooldowns.lock().unwrap();
+        let now = Instant::now();
+        if let Some(last) = map.get(cooldown_key) {
+            if now.duration_since(*last) < std::time::Duration::from_secs(30) {
+                return;
+            }
+        }
+        map.insert(cooldown_key.to_string(), now);
+    }
+    if let Some(handler) = WARNING_HANDLER.get() {
+        if let Some(cb) = handler.lock().unwrap().as_ref() {
+            cb(message);
+        }
+    }
+}
+
+/// UIPI blocks ShowWindow on windows of elevated (admin) processes from a
+/// non-elevated caller: it fails with ERROR_ACCESS_DENIED and the window stays
+/// visible. Detect this instead of silently pretending the toggle worked.
+fn show_window_checked(hwnd: HWND, cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) -> Result<bool, u32> {
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let prev_visible = ShowWindow(hwnd, cmd).as_bool();
+        let err = GetLastError();
+        if err == ERROR_ACCESS_DENIED {
+            Err(err.0)
+        } else {
+            Ok(prev_visible)
+        }
+    }
 }
 
 /// Never SW_HIDE an owned window (modals/dialogs/popups) or any window when multiple
@@ -863,11 +930,16 @@ pub fn toggle_app_window(
 /// Returns `true` if at least one matching window was handled.
 pub fn toggle_entry_windows(entry: &HotkeyEntry, hide_behavior: Option<&str>) -> bool {
     let rule_key = entry_rule_key(entry);
+    debug_log(&format!(
+        "toggle entry app={} exe={:?} hide_behavior={:?} rule_key={}",
+        entry.app, entry.exe_name, hide_behavior, rule_key
+    ));
 
     // 1. Recovery priority: if BindX previously hid one or more windows for this rule
     // and they are still hidden, restore them first so they are never orphaned behind
     // another visible window of the same process.
     let tracked_hidden = take_hidden_windows_for_rule(&rule_key);
+    debug_log(&format!("tracked_hidden={:?}", tracked_hidden.iter().map(|h| h.0 as isize).collect::<Vec<_>>()));
     if !tracked_hidden.is_empty() {
         let last_idx = tracked_hidden.len() - 1;
         for (idx, hwnd) in tracked_hidden.into_iter().enumerate() {
@@ -879,6 +951,7 @@ pub fn toggle_entry_windows(entry: &HotkeyEntry, hide_behavior: Option<&str>) ->
                 }
             }
         }
+        debug_log("restored tracked hidden windows");
         return true;
     }
 
@@ -894,25 +967,74 @@ pub fn toggle_entry_windows(entry: &HotkeyEntry, hide_behavior: Option<&str>) ->
     );
 
     let Some(target) = select_best_candidate(&candidates) else {
+        debug_log("no candidates -> return false");
         return false;
     };
+    debug_log(&format!(
+        "candidates={} target hwnd={:?} fg={} vis={} min={} unowned={} score={}",
+        candidates.len(),
+        target.hwnd.0 as isize,
+        target.is_foreground,
+        target.is_visible,
+        target.is_minimized,
+        target.is_unowned,
+        target.score
+    ));
+    for c in &candidates {
+        debug_log(&format!(
+            "  cand hwnd={:?} vis={} fg={} min={} unowned={} score={} class={} title={}",
+            c.hwnd.0 as isize, c.is_visible, c.is_foreground, c.is_minimized, c.is_unowned, c.score,
+            get_window_class_name(c.hwnd), get_window_title(c.hwnd)
+        ));
+    }
 
     if target.is_foreground && !target.is_minimized && target.is_visible {
         let visible_count = candidates.iter().filter(|c| c.is_visible).count();
+        let display_name = entry
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(entry.app.as_str());
         match select_hide_action(wants_sw_hide(hide_behavior), visible_count, target.is_unowned) {
             HideAction::SwHide => {
-                unsafe {
-                    let _ = ShowWindow(target.hwnd, SW_HIDE);
+                match show_window_checked(target.hwnd, SW_HIDE) {
+                    Ok(prev) => {
+                        debug_log(&format!("SW_HIDE hwnd={:?} prev_visible={}", target.hwnd.0 as isize, prev));
+                        record_hidden_window(target.hwnd, &rule_key);
+                    }
+                    Err(err) => {
+                        debug_log(&format!("SW_HIDE hwnd={:?} FAILED err={}", target.hwnd.0 as isize, err));
+                        notify_warning(
+                            &rule_key,
+                            &format!(
+                                "「{}」正以管理员身份运行，普通权限的 BindX 无法隐藏它（错误 {}）。请在 设置 → 系统选项 开启「最高权限自启」，或以管理员身份运行 BindX。",
+                                display_name, err
+                            ),
+                        );
+                    }
                 }
-                record_hidden_window(target.hwnd, &rule_key);
             }
             HideAction::Minimize => {
-                unsafe {
-                    let _ = ShowWindow(target.hwnd, SW_MINIMIZE);
+                match show_window_checked(target.hwnd, SW_MINIMIZE) {
+                    Ok(prev) => {
+                        debug_log(&format!("SW_MINIMIZE hwnd={:?} prev_visible={}", target.hwnd.0 as isize, prev));
+                    }
+                    Err(err) => {
+                        debug_log(&format!("SW_MINIMIZE hwnd={:?} FAILED err={}", target.hwnd.0 as isize, err));
+                        notify_warning(
+                            &rule_key,
+                            &format!(
+                                "「{}」正以管理员身份运行，普通权限的 BindX 无法最小化它（错误 {}）。请在 设置 → 系统选项 开启「最高权限自启」，或以管理员身份运行 BindX。",
+                                display_name, err
+                            ),
+                        );
+                    }
                 }
             }
         }
     } else {
+        debug_log(&format!("activate hwnd={:?}", target.hwnd.0 as isize));
         activate_window(target.hwnd);
     }
 

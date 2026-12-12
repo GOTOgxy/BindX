@@ -1,4 +1,6 @@
-use crate::autostart::{is_autostart_enabled, set_autostart};
+use crate::autostart::{
+    is_autostart_enabled, is_elevated_autostart_enabled, set_autostart, set_elevated_autostart,
+};
 use crate::config::{get_config_path, load_config, save_config, BindxConfig, WebDavConfig};
 use crate::engine::{HotkeyEngine, RemapEngine};
 use crate::updater::{check_for_updates, UpdateCheckResult};
@@ -28,8 +30,19 @@ pub fn get_config() -> Result<BindxConfig, String> {
 pub fn update_config(state: State<'_, AppState>, new_config: BindxConfig) -> Result<(), String> {
     save_config(&new_config)?;
 
-    // Sync autostart
-    let _ = set_autostart(new_config.app.autostart_enabled);
+    // Sync autostart: elevated mode uses a highest-privileges logon task instead
+    // of the registry Run key (one UAC confirmation only when the mode changes).
+    if new_config.app.autostart_enabled && new_config.app.autostart_elevated {
+        let _ = set_autostart(false);
+        if !is_elevated_autostart_enabled() {
+            let _ = set_elevated_autostart(true);
+        }
+    } else {
+        if is_elevated_autostart_enabled() {
+            let _ = set_elevated_autostart(false);
+        }
+        let _ = set_autostart(new_config.app.autostart_enabled);
+    }
 
     // Reload engines
     if new_config.app.hotkey_running {
@@ -82,8 +95,26 @@ pub fn get_engine_status(state: State<'_, AppState>) -> EngineStatus {
     EngineStatus {
         hotkey_running: state.hotkey_engine.is_running(),
         mouse_running: state.remap_engine.is_running(),
-        autostart: is_autostart_enabled(),
+        autostart: is_autostart_enabled() || is_elevated_autostart_enabled(),
     }
+}
+
+#[tauri::command]
+pub fn set_autostart_elevated(enable: bool) -> Result<bool, String> {
+    let mut cfg = load_config();
+    if enable {
+        set_elevated_autostart(true)?;
+        cfg.app.autostart_enabled = true;
+        cfg.app.autostart_elevated = true;
+    } else {
+        set_elevated_autostart(false)?;
+        cfg.app.autostart_elevated = false;
+        if cfg.app.autostart_enabled {
+            let _ = set_autostart(true);
+        }
+    }
+    save_config(&cfg)?;
+    Ok(enable)
 }
 
 #[tauri::command]
@@ -123,7 +154,11 @@ pub async fn download_from_webdav(
         state.remap_engine.stop();
     }
 
-    let _ = set_autostart(downloaded_cfg.app.autostart_enabled);
+    if downloaded_cfg.app.autostart_elevated {
+        let _ = set_autostart(false);
+    } else {
+        let _ = set_autostart(downloaded_cfg.app.autostart_enabled);
+    }
 
     Ok(downloaded_cfg)
 }

@@ -240,6 +240,7 @@ fn handle_hotkey_trigger(
     entry: &HotkeyEntry,
     toggle_cb: &Arc<Mutex<Option<Box<dyn Fn() + Send + Sync + 'static>>>>,
 ) {
+    crate::engine::win32::debug_log(&format!("hotkey trigger app={} name={:?}", entry.app, entry.name));
     // 1. Check if this is BindX itself
     if entry.app == "hot_key_manager" || entry.name.as_deref() == Some("BindX") {
         if let Some(cb) = toggle_cb.lock().unwrap().as_ref() {

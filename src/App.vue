@@ -1140,6 +1140,23 @@
                 </div>
               </div>
 
+              <!-- Tile: Elevated Autostart -->
+              <div class="setting-tile">
+                <div class="tile-icon-box autostart-box">
+                  <ShieldCheck class="w-5 h-5 text-indigo-500" />
+                </div>
+                <div class="tile-content">
+                  <span class="tile-title">最高权限自启（管理员）</span>
+                  <span class="tile-desc">通过任务计划在登录时静默以管理员运行，可控制提权应用；仅首次开启需确认一次 UAC，之后开机零点击</span>
+                </div>
+                <div class="tile-action">
+                  <label class="toggle-switch">
+                    <input type="checkbox" v-model="config.app.autostart_elevated" @change="onToggleAutostartElevated" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+
               <!-- Tile 2: Restore Modifiers -->
               <div class="setting-tile">
                 <div class="tile-icon-box keyboard-box">
@@ -1842,6 +1859,7 @@ const config = ref({
     mouse_running: false,
     autostart_enabled: true,
     autostart_minimized: true,
+    autostart_elevated: false,
     font_preset: '常规',
     output_delay_ms: 20,
     restore_held_modifiers: true,
@@ -1889,6 +1907,7 @@ const fetchConfig = async () => {
     if (data) {
       if (!data.app) data.app = {}
       if (data.app.autostart_minimized === undefined) data.app.autostart_minimized = true
+      if (data.app.autostart_elevated === undefined) data.app.autostart_elevated = false
       if (!data.app.theme) data.app.theme = 'light'
       if (!data.mouse) data.mouse = { mappings: [], mouse_mappings: [] }
       if (!data.mouse.mappings) data.mouse.mappings = []
@@ -1918,6 +1937,18 @@ const onToggleHotkeyEngine = async () => {
     showToast(config.value.app.hotkey_running ? '快捷键监听已启动' : '快捷键监听已暂停', 'info')
   } catch (e) {
     showToast('切换快捷键服务失败: ' + e, 'danger')
+  }
+}
+
+const onToggleAutostartElevated = async () => {
+  const target = config.value.app.autostart_elevated
+  try {
+    await invoke('set_autostart_elevated', { enable: target })
+    if (target) config.value.app.autostart_enabled = true
+    showToast(target ? '已启用最高权限自启，开机自动以管理员运行（无需确认）' : '已恢复普通权限自启', 'success')
+  } catch (e) {
+    config.value.app.autostart_elevated = !target
+    showToast('切换最高权限自启失败: ' + e, 'danger')
   }
 }
 
@@ -3181,6 +3212,11 @@ onMounted(async () => {
     await listen('update-progress', (event) => {
       if (event && event.payload) {
         updateProgress.value = event.payload
+      }
+    })
+    await listen('hotkey-warning', (event) => {
+      if (event && event.payload) {
+        showToast(String(event.payload), 'danger', 8000)
       }
     })
   } catch (err) {
