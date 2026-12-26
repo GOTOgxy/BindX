@@ -50,7 +50,7 @@
   - **最大化状态保留**（`activate_window`）：通过 `IsZoomed` 与 `WINDOWPLACEMENT` 的 `WPF_RESTORETOMAXIMIZED` 标志判定原窗口是否最大化；最小化还原时按需调用 `SW_SHOWMAXIMIZED` 或 `SW_RESTORE`，对已隐藏/后台窗口调用 `SW_SHOW`（避免 `SW_RESTORE` 强制取消最大化），原为最大化则补调 `SW_SHOWMAXIMIZED`，再置顶并聚焦。
   - **前台抢占回退**（`activate_window`）：常规 `AttachThreadInput + SetForegroundWindow` 失败（目标前台应用拒绝让出前台，如持有前台锁）时，模拟一次 ALT 轻击（`SendInput`，携带 `BINDX_EXTRA_INFO` 标记）使本进程成为最后输入进程以获得前台权，再重试 `SetForegroundWindow`；仅在首次尝试失败时触发，正常切换不产生额外按键。
 - **隐藏与恢复防丢护栏**（`toggle_entry_windows`）：
-  1. **多窗口 / 附属窗口保护**：当同规则存在 ≥ 2 个可见匹配窗口，或命中窗口带 `GW_OWNER`（弹出/设置/模态子窗）时，`hide` / `tray` 自动降级为 `SW_MINIMIZE`，避免子窗口从任务栏和 `Alt+Tab` 消失后无法找回。
+  1. **多窗口联动**。同一规则的任一匹配窗口在前台时，按热键整组最小化。再次按下或从其他应用切回时，整组恢复并置前，包括之前手动最小化的匹配窗口。多窗口下 `hide` / `tray` 也使用最小化，保留任务栏恢复入口。匹配的设置弹窗随所属主窗口收放，即使主窗口被模态弹窗暂时禁用。应用自行隐藏的辅助窗口不加入组内。
   2. **恢复优先与退出还原**：由 BindX 执行 `SW_HIDE` 隐藏的窗口会按规则键记录在 `HIDDEN_WINDOWS` 中；下次按下热键优先将同规则被藏窗口全部恢复（不被其他可见主窗口抢占），并在规则停用/删除、热键引擎停止或 BindX 退出时自动 `SW_SHOW` 还原。
   3. **管理员权限（UIPI）限制与显式告警**：Windows 禁止普通权限进程隐藏/最小化**以管理员身份运行**的进程窗口（`ShowWindow` 返回 `ERROR_ACCESS_DENIED`，但 `SetForegroundWindow` 仍可将其带到前台，表现为“能唤出、藏不掉”）。`show_window_checked` 会检测该失败：不再把窗口记入 `HIDDEN_WINDOWS`，并通过 `hotkey-warning` 事件弹出前端告警（同规则 30 秒冷却），提示以管理员身份运行 BindX 或让目标应用以普通权限运行。设置 `BINDX_DEBUG_LOG` 环境变量后可在 `%TEMP%\bindx_debug.log` 查看热键触发与窗口操作明细。
   4. **最高权限自启（`app.autostart_elevated`）**：设置 → 系统选项 提供「最高权限自启（管理员）」开关。开启时通过一次 UAC 确认（`ShellExecuteExW runas` 提权 `schtasks /Create /XML`）创建名为 `BindXAutostart` 的登录触发计划任务（`RunLevel=HighestAvailable`、电池可用、无执行时限、忽略重复实例），并移除注册表 `Run` 自启项；此后每次登录 BindX 静默以管理员启动、零点击，可正常控制提权应用。关闭时再次 UAC 确认删除任务并恢复普通 `Run` 自启。任务存在性用普通权限 `schtasks /Query` 检测；`update_config` 保存时按开关状态自动收敛两种自启模式。

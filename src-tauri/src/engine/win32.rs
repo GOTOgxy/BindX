@@ -289,7 +289,8 @@ struct WindowCandidate {
     hwnd: HWND,
     is_visible: bool,
     is_foreground: bool,
-    is_unowned: bool,
+    owner: HWND,
+    disabled: bool,
     is_minimized: bool,
     score: i32,
 }
@@ -464,9 +465,7 @@ fn collect_matching_windows(
         }
 
         let style = GetWindowLongW(hwnd, GWL_STYLE);
-        if criteria.title_keyword.is_none() && (style & (WS_DISABLED.0 as i32)) != 0 {
-            return BOOL(1);
-        }
+        let disabled = (style & WS_DISABLED.0 as i32) != 0;
 
         let class_name = get_window_class_name(hwnd);
         let ignored_classes = [
@@ -579,11 +578,8 @@ fn collect_matching_windows(
 
         // Score window quality so real main windows always beat auxiliary/lyric/daemon windows
         let mut score: i32 = 0;
-        let is_unowned = match GetWindow(hwnd, GW_OWNER) {
-            Ok(owner) => owner.0.is_null(),
-            Err(_) => true,
-        };
-        if is_unowned {
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        if owner.is_invalid() {
             score += 100;
         }
         if (style & ((WS_MINIMIZEBOX.0 | WS_THICKFRAME.0) as i32)) != 0 {
@@ -605,7 +601,8 @@ fn collect_matching_windows(
             hwnd,
             is_visible,
             is_foreground: hwnd == criteria.fg_hwnd,
-            is_unowned,
+            owner,
+            disabled,
             is_minimized: IsIconic(hwnd).as_bool(),
             score,
         });
@@ -617,7 +614,16 @@ fn collect_matching_windows(
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut criteria as *mut _ as isize));
     }
 
-    criteria.candidates
+    let mut candidates = criteria.candidates;
+    if title_keyword.is_none() {
+        let owners: Vec<_> = candidates.iter()
+            .filter(|window| window.is_visible && !window.owner.is_invalid())
+            .map(|window| window.owner)
+            .collect();
+        candidates.retain(|window| !window.disabled || (window.is_visible
+            && (window.is_minimized || owners.contains(&window.hwnd))));
+    }
+    candidates
 }
 
 pub fn find_window_ex(
@@ -833,7 +839,7 @@ pub fn restore_all_hidden_windows() {
     }
 }
 
-pub fn activate_window(hwnd: HWND) {
+fn show_window_preserving_size(hwnd: HWND) {
     unsafe {
         let mut wp = WINDOWPLACEMENT::default();
         wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
@@ -860,7 +866,12 @@ pub fn activate_window(hwnd: HWND) {
             }
         }
 
-        // Ensure window pops to topmost and un-cloaks
+    }
+}
+
+pub fn activate_window(hwnd: HWND) {
+    show_window_preserving_size(hwnd);
+    unsafe {
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -965,37 +976,35 @@ pub fn toggle_app_window(
     }
 }
 
-/// Toggle windows matching `entry`, prioritizing recovery of any windows previously
-/// hidden by BindX and downgrading unsafe SW_HIDE on multi-window / owned windows.
-/// Returns `true` if at least one matching window was handled.
+fn group_roots(candidates: &[WindowCandidate]) -> Vec<WindowCandidate> {
+    candidates.iter().copied().filter(|window| {
+        window.is_visible && !candidates.iter().any(|other| {
+            other.is_visible && other.hwnd == window.owner
+        })
+    }).collect()
+}
+
+fn raise_group(roots: &[WindowCandidate], focus: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_NOACTIVATE};
+
+    for window in roots.iter().rev().filter(|window| window.hwnd != focus) {
+        unsafe {
+            if !IsWindowVisible(window.hwnd).as_bool() {
+                continue;
+            }
+            if window.is_minimized {
+                show_window_preserving_size(window.hwnd);
+            }
+            let _ = SetWindowPos(window.hwnd, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        }
+    }
+    activate_window(focus);
+}
+
 pub fn toggle_entry_windows(entry: &HotkeyEntry, hide_behavior: Option<&str>) -> bool {
     let rule_key = entry_rule_key(entry);
-    debug_log(&format!(
-        "toggle entry app={} exe={:?} hide_behavior={:?} rule_key={}",
-        entry.app, entry.exe_name, hide_behavior, rule_key
-    ));
-
-    // 1. Recovery priority: if BindX previously hid one or more windows for this rule
-    // and they are still hidden, restore them first so they are never orphaned behind
-    // another visible window of the same process.
-    let tracked_hidden = take_hidden_windows_for_rule(&rule_key);
-    debug_log(&format!("tracked_hidden={:?}", tracked_hidden.iter().map(|h| h.0 as isize).collect::<Vec<_>>()));
-    if !tracked_hidden.is_empty() {
-        let last_idx = tracked_hidden.len() - 1;
-        for (idx, hwnd) in tracked_hidden.into_iter().enumerate() {
-            if idx == last_idx {
-                activate_window(hwnd);
-            } else {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
-            }
-        }
-        debug_log("restored tracked hidden windows");
-        return true;
-    }
-
-    // 2. Otherwise inspect all live matching windows of the target rule.
+    let mut tracked = take_hidden_windows_for_rule(&rule_key);
     let is_web_app = entry.target_type.as_deref() == Some("browser_tab");
     let (exe_name, title_keyword) = resolve_entry_exe_and_title(entry);
     let hints = build_entry_hints(entry);
@@ -1006,78 +1015,54 @@ pub fn toggle_entry_windows(entry: &HotkeyEntry, hide_behavior: Option<&str>) ->
         is_web_app,
     );
 
+    let roots = group_roots(&candidates);
+    if let Some(focus) = tracked.pop() {
+        for hwnd in tracked {
+            show_window_preserving_size(hwnd);
+        }
+        raise_group(&roots, focus);
+        return true;
+    }
+
     let Some(target) = select_best_candidate(&candidates) else {
-        debug_log("no candidates -> return false");
         return false;
     };
-    debug_log(&format!(
-        "candidates={} target hwnd={:?} fg={} vis={} min={} unowned={} score={}",
-        candidates.len(),
-        target.hwnd.0 as isize,
-        target.is_foreground,
-        target.is_visible,
-        target.is_minimized,
-        target.is_unowned,
-        target.score
-    ));
-    for c in &candidates {
-        debug_log(&format!(
-            "  cand hwnd={:?} vis={} fg={} min={} unowned={} score={} class={} title={}",
-            c.hwnd.0 as isize, c.is_visible, c.is_foreground, c.is_minimized, c.is_unowned, c.score,
-            get_window_class_name(c.hwnd), get_window_title(c.hwnd)
+    debug_log(&format!("toggle {} roots={} target={:?} foreground={}",
+        rule_key, roots.len(), target.hwnd, target.is_foreground));
+
+    if !target.is_foreground || target.is_minimized || !target.is_visible {
+        raise_group(&roots, target.hwnd);
+        return true;
+    }
+
+    let visible_count = candidates.iter().filter(|window| window.is_visible).count();
+    let action = select_hide_action(
+        wants_sw_hide(hide_behavior), visible_count, target.owner.is_invalid() && !target.disabled,
+    );
+    let (command, verb) = match action {
+        HideAction::SwHide => (SW_HIDE, "隐藏"),
+        HideAction::Minimize => (SW_MINIMIZE, "最小化"),
+    };
+    let mut denied = false;
+    for window in roots.iter().rev().filter(|window| !window.is_minimized) {
+        if !unsafe { IsWindowVisible(window.hwnd).as_bool() } {
+            continue;
+        }
+        let result = show_window_checked(window.hwnd, command);
+        debug_log(&format!("{:?} hwnd={:?} result={:?}", action, window.hwnd, result));
+        match result {
+            Ok(true) if action == HideAction::SwHide => record_hidden_window(window.hwnd, &rule_key),
+            Err(_) => denied = true,
+            _ => {}
+        }
+    }
+    if denied {
+        let name = entry.name.as_deref().map(str::trim)
+            .filter(|name| !name.is_empty()).unwrap_or(&entry.app);
+        notify_warning(&rule_key, &format!(
+            "Windows 拒绝{verb}「{name}」的部分或全部窗口（错误 5）。请检查应用权限，或在设置中开启「最高权限自启」。"
         ));
     }
-
-    if target.is_foreground && !target.is_minimized && target.is_visible {
-        let visible_count = candidates.iter().filter(|c| c.is_visible).count();
-        let display_name = entry
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(entry.app.as_str());
-        match select_hide_action(wants_sw_hide(hide_behavior), visible_count, target.is_unowned) {
-            HideAction::SwHide => {
-                match show_window_checked(target.hwnd, SW_HIDE) {
-                    Ok(prev) => {
-                        debug_log(&format!("SW_HIDE hwnd={:?} prev_visible={}", target.hwnd.0 as isize, prev));
-                        record_hidden_window(target.hwnd, &rule_key);
-                    }
-                    Err(err) => {
-                        debug_log(&format!("SW_HIDE hwnd={:?} FAILED err={}", target.hwnd.0 as isize, err));
-                        notify_warning(
-                            &rule_key,
-                            &format!(
-                                "「{}」正以管理员身份运行，普通权限的 BindX 无法隐藏它（错误 {}）。请在 设置 → 系统选项 开启「最高权限自启」，或以管理员身份运行 BindX。",
-                                display_name, err
-                            ),
-                        );
-                    }
-                }
-            }
-            HideAction::Minimize => {
-                match show_window_checked(target.hwnd, SW_MINIMIZE) {
-                    Ok(prev) => {
-                        debug_log(&format!("SW_MINIMIZE hwnd={:?} prev_visible={}", target.hwnd.0 as isize, prev));
-                    }
-                    Err(err) => {
-                        debug_log(&format!("SW_MINIMIZE hwnd={:?} FAILED err={}", target.hwnd.0 as isize, err));
-                        notify_warning(
-                            &rule_key,
-                            &format!(
-                                "「{}」正以管理员身份运行，普通权限的 BindX 无法最小化它（错误 {}）。请在 设置 → 系统选项 开启「最高权限自启」，或以管理员身份运行 BindX。",
-                                display_name, err
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-    } else {
-        debug_log(&format!("activate hwnd={:?}", target.hwnd.0 as isize));
-        activate_window(target.hwnd);
-    }
-
     true
 }
 
@@ -1999,6 +1984,66 @@ pub fn open_url_in_browser(url: &str, browser_exe: Option<&str>, app_window: boo
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn toggle_restores_both_windows_and_owned_popup() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+
+        let exe = std::env::current_exe().unwrap();
+        let entry = sample_entry("group-test", exe.file_name().unwrap().to_str(), Some("BindX group"));
+        unsafe {
+            let create = |owner: HWND| {
+                CreateWindowExW(
+                    Default::default(), w!("STATIC"), w!("BindX group"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 240, 120,
+                    owner, None, None, None,
+                ).unwrap()
+            };
+            let main = create(HWND::default());
+            let peer = create(HWND::default());
+            let popup = create(main);
+            activate_window(popup);
+            assert_eq!(GetForegroundWindow(), popup);
+            assert!(toggle_entry_windows(&entry, Some("hide")));
+            assert!(IsIconic(main).as_bool() && IsIconic(peer).as_bool());
+            assert!(!IsWindowVisible(popup).as_bool());
+            assert!(toggle_entry_windows(&entry, Some("hide")));
+            for hwnd in [popup, peer, main] {
+                assert!(IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool());
+                DestroyWindow(hwnd).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn group_keeps_minimized_peers_and_skips_hidden_helpers_and_owned_dialogs() {
+        let make_window = |id: usize| WindowCandidate {
+            hwnd: HWND(id as *mut _),
+            owner: HWND::default(),
+            disabled: false,
+            is_visible: true,
+            is_foreground: false,
+            is_minimized: false,
+            score: 0,
+        };
+        let main = WindowCandidate { disabled: true, ..make_window(1) };
+        let peer = WindowCandidate { is_minimized: true, ..make_window(2) };
+        let dialog = WindowCandidate {
+            owner: main.hwnd, is_foreground: true, ..make_window(3)
+        };
+        let helper = WindowCandidate { is_visible: false, ..make_window(4) };
+        let windows = [dialog, main, peer, helper];
+        let roots = group_roots(&windows);
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].hwnd, main.hwnd);
+        assert_eq!(roots[1].hwnd, peer.hwnd);
+        assert_eq!(select_best_candidate(&windows).unwrap().hwnd, dialog.hwnd);
+        assert_eq!(group_roots(&[dialog])[0].hwnd, dialog.hwnd);
+    }
 
     fn sample_entry(app: &str, exe_name: Option<&str>, title_keyword: Option<&str>) -> HotkeyEntry {
         HotkeyEntry {

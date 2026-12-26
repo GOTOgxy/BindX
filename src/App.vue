@@ -1425,16 +1425,16 @@
           <div v-if="hotkeyModal.data.target_type !== 'browser_tab'" class="form-item">
             <label class="form-label">切换行为</label>
             <select class="input-field" v-model="hotkeyModal.data._runtime_profile.hide_behavior">
-              <option value="minimize">最小化切换 (默认，前台再次按下最小化)</option>
-              <option value="tray">托盘切换 (适用于网易云音乐、微信等后台软件)</option>
-              <option value="hide">窗口隐藏 (单主窗口 SW_HIDE，多窗口自动降级最小化)</option>
+              <option value="minimize">最小化切换（默认，所有匹配窗口一起收放）</option>
+              <option value="tray">托盘切换（多窗口时整组最小化和恢复）</option>
+              <option value="hide">窗口隐藏（多窗口时整组最小化和恢复）</option>
             </select>
           </div>
           <div v-else class="form-item">
             <label class="form-label">切换行为</label>
             <select class="input-field" v-model="hotkeyModal.data._runtime_profile.hide_behavior">
-              <option value="minimize">最小化切换 (前台再次按下最小化)</option>
-              <option value="hide">窗口隐藏 (单主窗口 SW_HIDE，多窗口自动降级最小化)</option>
+              <option value="minimize">最小化切换（所有匹配窗口一起收放）</option>
+              <option value="hide">窗口隐藏（多窗口时整组最小化和恢复）</option>
             </select>
           </div>
 
